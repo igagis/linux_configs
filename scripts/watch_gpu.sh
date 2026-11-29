@@ -8,6 +8,8 @@ command -v sensors >/dev/null 2>&1 || { echo "watch_gpu: 'sensors' not found (in
 
 Y=$'\033[33m'; G=$'\033[32m'; R=$'\033[31m'; WBG=$'\033[97;41m'; RES=$'\033[0m'
 
+NC=8   # number of table columns
+
 # PCI slot -> card number map (DRM sysfs)
 declare -A CARD_BY_SLOT=()
 for uev in /sys/class/drm/card[0-9]*/device/uevent; do
@@ -125,6 +127,35 @@ read_sensors() {
   done
 }
 
+svc_info() { # $1 = card number ("" = unmapped) -> REPLY_N / REPLY_U
+  # REPLY_N: "qwen3.8" | "inkling" | "" ; REPLY_U: uptime string | ""
+  local card="$1" l a ts svc now up d h m s
+  REPLY_N=""; REPLY_U=""
+  [ -n "$card" ] || return 0
+  for svc in "llama-qwen3.8@$card" "llama-inkling@$card"; do
+    a=""; ts=""
+    while IFS= read -r l; do
+      case $l in
+        ActiveState=*) a=${l#ActiveState=} ;;
+        ActiveEnterTimestampMonotonic=*) ts=${l#ActiveEnterTimestampMonotonic=} ;;
+      esac
+    done < <(systemctl --user show -p ActiveState -p ActiveEnterTimestampMonotonic "$svc.service" 2>/dev/null) || true
+    [ "$a" = active ] && [ -n "$ts" ] || continue
+    REPLY_N="${svc#llama-}"
+    REPLY_N="${REPLY_N/@*/}"
+    now=$(< /proc/uptime)
+    up=$(( 10#${now%%.*} - 10#$ts / 1000000 ))
+    (( up < 0 )) && up=0
+    d=$(( up / 86400 )); h=$(( (up % 86400) / 3600 )); m=$(( (up % 3600) / 60 )); s=$(( up % 60 ))
+    if   (( d > 0 )); then REPLY_U="${d}d ${h}h"
+    elif (( h > 0 )); then REPLY_U="${h}h ${m}m"
+    elif (( m > 0 )); then REPLY_U="${m}m ${s}s"
+    else REPLY_U="${s}s"; fi
+    return 0
+  done
+  return 0
+}
+
 vram_cell() { # $1 = card number ("" = unmapped) -> REPLY_C / REPLY_P
   local c="-" p="-"
   if [ -n "$1" ]; then
@@ -174,7 +205,7 @@ temp_cell() { # $1 = adapter -> REPLY_C / REPLY_P
   REPLY_C=${out%/}; REPLY_P=${plain%/}
 }
 
-# flat cell arrays: A=colored, AP=plain, AL=display length; layout: hdr1(6) hdr2(6) rows(6*n)
+# flat cell arrays: A=colored, AP=plain, AL=display length; layout: hdr1(NC) hdr2(NC) rows(NC*n)
 A=(); AP=(); AL=()
 W=()
 
@@ -202,7 +233,7 @@ cell() { # $1=width $2=plain display len $3=colored -> REPLY = centered, 1-space
 
 print_row() { # $1 = flat offset
   local off=$1 out="│" i idx
-  for (( i=0; i<6; i++ )); do
+  for (( i=0; i<NC; i++ )); do
     idx=$(( off + i ))
     cell "${W[i]}" "${AL[idx]}" "${A[idx]}"
     out+="${REPLY}│"
@@ -212,21 +243,21 @@ print_row() { # $1 = flat offset
 
 print_sep() {
   local out="├" i k line
-  for (( i=0; i<6; i++ )); do
+  for (( i=0; i<NC; i++ )); do
     line=""
     for (( k=0; k<=W[i]+1; k++ )); do line+="─"; done
     out+="$line"
-    if (( i < 5 )); then out+="┼"; else out+="┤"; fi
+    if (( i < NC - 1 )); then out+="┼"; else out+="┤"; fi
   done
   printf '%s\033[K\n' "$out"
 }
 
 render() {
   A=(); AP=(); W=()
-  local h1=("card" "vram" "edge/junc/mem" "fan/pwm" "sclk/mclk" "power/cap")
-  local h2=("" "(GiB)" "(°C)" "(rpm/%)" "(GHz)" "(W)")
+  local h1=("card" "vram" "edge/junc/mem" "fan/pwm" "sclk/mclk" "power/cap" "service" "uptime")
+  local h2=("" "(GiB)" "(°C)" "(rpm/%)" "(GHz)" "(W)" "(running)" "(age)")
   local n=${#CURS[@]} i j cur
-  local -a C1P=() C1C=() C2P=() C2C=() C3=() C4=() C5=()
+  local -a C1P=() C1C=() C2P=() C2C=() C3=() C4=() C5=() C6=() C7=()
 
   A+=("${h1[@]}"); AP+=("${h1[@]}")
   A+=("${h2[@]}"); AP+=("${h2[@]}")
@@ -247,16 +278,20 @@ render() {
     if [ -n "$pv" ]; then watt "$pv"; pv=$REPLY; else pv="-"; fi
     if [ -n "$cv" ]; then watt "$cv"; cv=$REPLY; else cv="-"; fi
     C5+=("$pv/$cv")
-    A+=("${LABS[i]}" "${C1C[i]}" "${C2C[i]}" "${C3[i]}" "${C4[i]}" "${C5[i]}")
-    AP+=("${LABS[i]}" "${C1P[i]}" "${C2P[i]}" "${C3[i]}" "${C4[i]}" "${C5[i]}")
+    svc_info "${IDXES[i]}"
+    local svc_c="${REPLY_N:--}" up_c="${REPLY_U:--}"
+    C6+=("$svc_c")
+    C7+=("$up_c")
+    A+=("${LABS[i]}" "${C1C[i]}" "${C2C[i]}" "${C3[i]}" "${C4[i]}" "${C5[i]}" "${C6[i]}" "${C7[i]}")
+    AP+=("${LABS[i]}" "${C1P[i]}" "${C2P[i]}" "${C3[i]}" "${C4[i]}" "${C5[i]}" "${C6[i]}" "${C7[i]}")
   done
 
-  local m k total=$(( 12 + n * 6 ))
-  for (( i=0; i<6; i++ )); do
+  local m k total=$(( (2 + n) * NC ))
+  for (( i=0; i<NC; i++ )); do
     dlen "${A[i]}"; m=$REPLY
-    dlen "${A[i+6]}"; if (( REPLY > m )); then m=$REPLY; fi
+    dlen "${A[i+NC]}"; if (( REPLY > m )); then m=$REPLY; fi
     for (( j=0; j<n; j++ )); do
-      dlen "${AP[12 + j * 6 + i]}"
+      dlen "${AP[2 * NC + j * NC + i]}"
       if (( REPLY > m )); then m=$REPLY; fi
     done
     W+=("$m")
@@ -266,9 +301,9 @@ render() {
   done
 
   print_row 0
-  print_row 6
+  print_row $NC
   print_sep
-  for (( j=0; j<n; j++ )); do print_row $(( 12 + j * 6 )); done
+  for (( j=0; j<n; j++ )); do print_row $(( 2 * NC + j * NC )); done
 }
 
 printf '\033[2J'                      # clear once; afterwards overwrite in place (no flicker)
