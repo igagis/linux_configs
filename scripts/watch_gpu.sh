@@ -128,31 +128,43 @@ read_sensors() {
 }
 
 svc_info() { # $1 = card number ("" = unmapped) -> REPLY_N / REPLY_U
-  # REPLY_N: "qwen3.8" | "inkling" | "" ; REPLY_U: uptime string | ""
-  local card="$1" l a ts svc now up d h m s
+  # REPLY_N: model name taken from any running llama-XXX@<card> service ("" if none) ;
+  # REPLY_U: uptime string | ""
+  local card="$1" u l a ts name xxx inst match now up d h m s
   REPLY_N=""; REPLY_U=""
   [ -n "$card" ] || return 0
-  for svc in "llama-qwen3.8@$card" "llama-inkling@$card"; do
-    a=""; ts=""
-    while IFS= read -r l; do
-      case $l in
-        ActiveState=*) a=${l#ActiveState=} ;;
-        ActiveEnterTimestampMonotonic=*) ts=${l#ActiveEnterTimestampMonotonic=} ;;
-      esac
-    done < <(systemctl --user show -p ActiveState -p ActiveEnterTimestampMonotonic "$svc.service" 2>/dev/null) || true
-    [ "$a" = active ] && [ -n "$ts" ] || continue
-    REPLY_N="${svc#llama-}"
-    REPLY_N="${REPLY_N/@*/}"
-    now=$(< /proc/uptime)
-    up=$(( 10#${now%%.*} - 10#$ts / 1000000 ))
-    (( up < 0 )) && up=0
-    d=$(( up / 86400 )); h=$(( (up % 86400) / 3600 )); m=$(( (up % 3600) / 60 )); s=$(( up % 60 ))
-    if   (( d > 0 )); then REPLY_U="${d}d ${h}h"
-    elif (( h > 0 )); then REPLY_U="${h}h ${m}m"
-    elif (( m > 0 )); then REPLY_U="${m}m ${s}s"
-    else REPLY_U="${s}s"; fi
-    return 0
-  done
+  match=""
+  # pick the first running user service named llama-<name>@<card>.service
+  while IFS= read -r u; do
+    [ -n "$u" ] || continue
+    name=${u#llama-}
+    [ "$name" = "$u" ] && continue   # not a llama- service
+    name=${name%.service}
+    xxx=${name%%@*}          # model name between llama- and @
+    inst=${name#*@}
+    [ "$inst" = "$card" ] || continue
+    match=$u
+    break
+  done < <(systemctl --user list-units --type=service --no-legend --no-pager "llama-*@$card.service" 2>/dev/null | awk '{print $1}') || true
+  [ -n "$match" ] || return 0
+  a=""; ts=""
+  while IFS= read -r l; do
+    case $l in
+      ActiveState=*) a=${l#ActiveState=} ;;
+      ActiveEnterTimestampMonotonic=*) ts=${l#ActiveEnterTimestampMonotonic=} ;;
+    esac
+  done < <(systemctl --user show -p ActiveState -p ActiveEnterTimestampMonotonic "$match" 2>/dev/null) || true
+  [ "$a" = active ] || { REPLY_N="$xxx"; return 0; }
+  REPLY_N="$xxx"
+  [ -n "$ts" ] || return 0
+  now=$(< /proc/uptime)
+  up=$(( 10#${now%%.*} - 10#$ts / 1000000 ))
+  (( up < 0 )) && up=0
+  d=$(( up / 86400 )); h=$(( (up % 86400) / 3600 )); m=$(( (up % 3600) / 60 )); s=$(( up % 60 ))
+  if   (( d > 0 )); then REPLY_U="${d}d ${h}h"
+  elif (( h > 0 )); then REPLY_U="${h}h ${m}m"
+  elif (( m > 0 )); then REPLY_U="${m}m ${s}s"
+  else REPLY_U="${s}s"; fi
   return 0
 }
 
